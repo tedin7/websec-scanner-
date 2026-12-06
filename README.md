@@ -116,3 +116,11 @@ MIT License - see [LICENSE](LICENSE) file.
 ## Contributing
 
 Contributions welcome! Please open an issue or submit a pull request.
+
+---
+
+## Production Dev-Kits
+
+- [Cloudflare Bot Shield + AI Scraper Edge Kit](https://tommaso83.gumroad.com/l/cf-bot-shield-kit) (EUR 149)
+- [MCP Server Security & Prompt-Injection Auditor](https://tommaso83.gumroad.com/l/mcp-security-auditor) (EUR 79)
+- Full catalog: https://tedin7.github.io/
