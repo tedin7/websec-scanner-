@@ -18,6 +18,134 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
+# Pre-compiled patterns (avoid per-page regex recompilation and redundant IGNORECASE on lowercased content)
+_LINK_ATTR_RE = re.compile(r'(?:href|src|action)=["\']([^"\']+)["\']', re.IGNORECASE)
+
+_VULN_CHECKS = (
+    (
+        re.compile(r"(sql\s*syntax|mysql_fetch|pg_query|sqlite_|ora-\d{5}|sql\s*server.*?error|unclosed quotation mark)"),
+        "sql_error_disclosure",
+        ("sql", "mysql_fetch", "pg_query", "sqlite_", "ora-", "unclosed quotation mark"),
+    ),
+    (
+        re.compile(r"(<script[^>]*>(?:document\.cookie|eval\(|alert\(|window\.location)[^<]*</script>)"),
+        "potential_xss_injection",
+        ("<script",),
+    ),
+    (
+        re.compile(r"(/etc/passwd|/etc/shadow|/windows/system32|\.\./\.\./|proc/self/environ)"),
+        "potential_directory_traversal",
+        ("/etc/", "/windows/system32", "../../", "proc/self/environ"),
+    ),
+    (
+        re.compile(r"(fatal error:|parse error:|warning:|notice:|stack\s*trace:|traceback \(most recent|exception in thread)"),
+        "error_disclosure",
+        ("error:", "warning:", "notice:", "stack", "traceback (", "exception in thread"),
+    ),
+    (
+        re.compile(r"(password\s*[=:]\s*[\"'][^\"']{4,}[\"']|api[_-]?key\s*[=:]\s*[\"'][a-z0-9]{16,}[\"'])"),
+        "hardcoded_credentials",
+        ("password", "api"),
+    ),
+    (
+        re.compile(r"(mongodb://|mysql://|postgres://|redis://)[^\s\"'<>]+"),
+        "exposed_connection_string",
+        ("mongodb://", "mysql://", "postgres://", "redis://"),
+    ),
+    (
+        re.compile(r"(-----begin\s*(rsa\s*)?private key-----|-----begin openssh private key-----)"),
+        "exposed_private_key",
+        ("-----begin",),
+    ),
+)
+
+_SEVERITY_MAP = {
+    "sql_error_disclosure": "critical",
+    "exposed_connection_string": "critical",
+    "exposed_private_key": "critical",
+    "hardcoded_credentials": "critical",
+    "api_key_exposure": "critical",
+    "cors_wildcard_with_credentials": "critical",
+    "ssl_certificate_expired": "critical",
+    "sensitive_file_exposed": "critical",
+    "potential_xss_injection": "high",
+    "potential_directory_traversal": "high",
+    "cors_origin_reflection": "high",
+    "outdated_tls_version": "high",
+    "ssl_error": "high",
+    "form_security_issues": "high",
+    "open_redirect": "high",
+    "error_disclosure": "high",
+    "missing_security_headers": "medium",
+    "insecure_cookie": "medium",
+    "cors_null_origin": "medium",
+    "ssl_certificate_expiring_soon": "medium",
+    "stack_trace_exposure": "medium",
+    "connection_error": "low",
+    "server_info_disclosure": "low",
+    "wordpress_version_disclosure": "low",
+    "email_disclosure": "low",
+    "internal_ip_disclosure": "low",
+    "technology_detected": "info",
+}
+
+_WP_VERSION_PATTERNS = (
+    (re.compile(r"wp-content/themes/[^/]+/style\.css\?ver=(\d+\.\d+\.\d+)"), "wp-content/themes/"),
+    (re.compile(r"wp-includes/js/jquery/jquery\.js\?ver=(\d+\.\d+\.\d+)"), "wp-includes/js/jquery/"),
+    (re.compile(r'generator".*?wordpress (\d+\.\d+\.\d+)'), "wordpress "),
+)
+
+_FORM_RE = re.compile(r"<form[^>]*>(.*?)</form>", re.DOTALL)
+_CSRF_RE = re.compile(r"(csrf|_token|authenticity_token|__requestverificationtoken)")
+_PASSWORD_INPUT_RE = re.compile(r'<input[^>]*type=["\']password["\'][^>]*>')
+_ACTION_RE = re.compile(r'action=["\']([^"\']*)["\']')
+_METHOD_RE = re.compile(r'method=["\']([^"\']*)["\']')
+
+_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+_INTERNAL_IP_RE = re.compile(
+    r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b"
+)
+_STACK_TRACE_PATTERNS = (
+    (re.compile(r"at\s+[\w.]+\([\w]+\.java:\d+\)"), ".java:"),
+    (re.compile(r'File\s+"[^"]+",\s+line\s+\d+'), "File "),
+    (re.compile(r"at\s+[\w\\/.]+\.php:\d+"), ".php:"),
+    (re.compile(r"at\s+[\w.]+\s+\([^)]+:\d+:\d+\)"), "at "),
+)
+_SECRET_PATTERNS = (
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS Access Key ID", "AKIA"),
+    (re.compile(r"ASIA[0-9A-Z]{16}"), "AWS Temporary Access Key", "ASIA"),
+    (re.compile(r"(?:sk|pk)_live_[0-9a-zA-Z]{24,}"), "Stripe API Key", "_live_"),
+    (re.compile(r"ghp_[0-9a-zA-Z]{36}"), "GitHub Personal Access Token", "ghp_"),
+    (re.compile(r"gho_[0-9a-zA-Z]{36}"), "GitHub OAuth Token", "gho_"),
+    (re.compile(r"xoxb-[0-9]{11,13}-[0-9]{11,13}-[a-zA-Z0-9]{24}"), "Slack Bot Token", "xoxb-"),
+    (re.compile(r"AIza[0-9A-Za-z\-_]{35}"), "Google API Key", "AIza"),
+    (re.compile(r"ya29\.[0-9A-Za-z\-_]+"), "Google OAuth Token", "ya29."),
+)
+_FRAMEWORK_TOKENS = (
+    (("wp-content", "wp-includes"), "WordPress"),
+    (("drupal", "sites/default", "sites/all"), "Drupal"),
+    (("joomla", "/administrator/", "com_content"), "Joomla"),
+    (("laravel", "laravel_session"), "Laravel"),
+    (("django", "csrfmiddlewaretoken"), "Django"),
+    (("rails", "action_controller", "_rails"), "Ruby on Rails"),
+    (("express", "connect.sid"), "Express.js"),
+    (("next.js", "__next", "_next"), "Next.js"),
+    (("react", "reactroot", "__react"), "React"),
+    (("angular", "ng-version", "ng-app"), "Angular"),
+    (("vue.js", "v-cloak", "vue-router"), "Vue.js"),
+    (("shopify", "cdn.shopify"), "Shopify"),
+    (("wix.com", "wixstatic"), "Wix"),
+    (("squarespace", "sqsp"), "Squarespace"),
+)
+_HEADER_TECH = (
+    ("X-Powered-By", None),
+    ("X-AspNet-Version", "ASP.NET"),
+    ("X-Generator", None),
+    ("X-Drupal-Cache", "Drupal"),
+    ("X-Drupal-Dynamic-Cache", "Drupal"),
+)
+
+
 class SecurityURLChecker:
     def __init__(self, delay=1.0, check_vulnerabilities=True, threads=1,
                  skip_ssl=False, skip_sensitive_files=False):
@@ -49,23 +177,8 @@ class SecurityURLChecker:
                 self.logger.warning(f"Failed to fetch {url}: {response.status_code}")
                 return set(), None
 
-            # Extract href and src attributes
-            all_links = set()
-
-            # Find href attributes
-            hrefs = re.findall(
-                r'href=["\']([^"\']+)["\']', response.text, re.IGNORECASE
-            )
-            # Find src attributes
-            srcs = re.findall(r'src=["\']([^"\']+)["\']', response.text, re.IGNORECASE)
-            # Find action attributes in forms
-            actions = re.findall(
-                r'action=["\']([^"\']+)["\']', response.text, re.IGNORECASE
-            )
-
-            all_links.update(hrefs)
-            all_links.update(srcs)
-            all_links.update(actions)
+            # Extract href, src, and action attributes in a single pass
+            all_links = set(_LINK_ATTR_RE.findall(response.text))
 
             # Clean and convert to absolute URLs
             cleaned = set()
@@ -109,47 +222,11 @@ class SecurityURLChecker:
             content = response.text.lower()
             headers = response.headers
 
-            # Check for common vulnerabilities (refined patterns to reduce false positives)
-            vuln_checks = [
-                # SQL Injection patterns - look for actual SQL in error messages or URLs
-                (
-                    r"(sql\s*syntax|mysql_fetch|pg_query|sqlite_|ORA-\d{5}|SQL\s*Server.*?error|unclosed quotation mark)",
-                    "sql_error_disclosure",
-                ),
-                # XSS - only flag inline event handlers in user content areas, not in scripts
-                (
-                    r"(<script[^>]*>(?:document\.cookie|eval\(|alert\(|window\.location)[^<]*</script>)",
-                    "potential_xss_injection",
-                ),
-                # Directory traversal - actual path traversal in URLs/params
-                (
-                    r"(\/etc\/passwd|\/etc\/shadow|\/windows\/system32|\.\.\/\.\.\/|proc\/self\/environ)",
-                    "potential_directory_traversal",
-                ),
-                # Debug/error information disclosure
-                (
-                    r"(Fatal error:|Parse error:|Warning:|Notice:|stack\s*trace:|Traceback \(most recent|Exception in thread)",
-                    "error_disclosure",
-                ),
-                # Hardcoded credentials in HTML (not JS variables)
-                (
-                    r"(password\s*[=:]\s*[\"'][^\"']{4,}[\"']|api[_-]?key\s*[=:]\s*[\"'][a-zA-Z0-9]{16,}[\"'])",
-                    "hardcoded_credentials",
-                ),
-                # Database connection strings
-                (
-                    r"(mongodb://|mysql://|postgres://|redis://)[^\s\"'<>]+",
-                    "exposed_connection_string",
-                ),
-                # Private keys
-                (
-                    r"(-----BEGIN\s*(RSA\s*)?PRIVATE KEY-----|-----BEGIN OPENSSH PRIVATE KEY-----)",
-                    "exposed_private_key",
-                ),
-            ]
-
-            for pattern, vuln_type in vuln_checks:
-                matches = re.findall(pattern, content, re.IGNORECASE)
+            # Check for common vulnerabilities (precompiled patterns + literal prechecks)
+            for compiled_re, vuln_type, hints in _VULN_CHECKS:
+                if not any(h in content for h in hints):
+                    continue
+                matches = compiled_re.findall(content)
                 if matches:
                     vulnerabilities.append(
                         {
@@ -197,41 +274,7 @@ class SecurityURLChecker:
 
     def _get_severity(self, vuln_type):
         """Determine severity level for vulnerability type"""
-        severity_map = {
-            # Critical
-            "sql_error_disclosure": "critical",
-            "exposed_connection_string": "critical",
-            "exposed_private_key": "critical",
-            "hardcoded_credentials": "critical",
-            "api_key_exposure": "critical",
-            "cors_wildcard_with_credentials": "critical",
-            "ssl_certificate_expired": "critical",
-            "sensitive_file_exposed": "critical",
-            # High
-            "potential_xss_injection": "high",
-            "potential_directory_traversal": "high",
-            "cors_origin_reflection": "high",
-            "outdated_tls_version": "high",
-            "ssl_error": "high",
-            "form_security_issues": "high",
-            "open_redirect": "high",
-            "error_disclosure": "high",
-            # Medium
-            "missing_security_headers": "medium",
-            "insecure_cookie": "medium",
-            "cors_null_origin": "medium",
-            "ssl_certificate_expiring_soon": "medium",
-            "stack_trace_exposure": "medium",
-            # Low
-            "connection_error": "low",
-            "server_info_disclosure": "low",
-            "wordpress_version_disclosure": "low",
-            "email_disclosure": "low",
-            "internal_ip_disclosure": "low",
-            # Info
-            "technology_detected": "info",
-        }
-        return severity_map.get(vuln_type, "medium")
+        return _SEVERITY_MAP.get(vuln_type, "medium")
 
     def _check_headers(self, headers, url):
         """Check HTTP headers for security issues"""
@@ -285,14 +328,10 @@ class SecurityURLChecker:
         vulnerabilities = []
 
         # Check for WordPress version in meta tags or headers
-        wp_version_patterns = [
-            r"wp-content/themes/[^/]+/style\.css\?ver=(\d+\.\d+\.\d+)",
-            r"wp-includes/js/jquery/jquery\.js\?ver=(\d+\.\d+\.\d+)",
-            r'generator".*?wordpress (\d+\.\d+\.\d+)',
-        ]
-
-        for pattern in wp_version_patterns:
-            match = re.search(pattern, content)
+        for compiled_re, hint in _WP_VERSION_PATTERNS:
+            if hint not in content:
+                continue
+            match = compiled_re.search(content)
             if match:
                 version = match.group(1)
                 vulnerabilities.append(
@@ -563,32 +602,31 @@ class SecurityURLChecker:
 
     def _check_forms(self, content, url):
         """Analyze forms for security issues"""
+        if "<form" not in content:
+            return []
         vulnerabilities = []
 
         # Find all forms
-        forms = re.findall(r'<form[^>]*>(.*?)</form>', content, re.IGNORECASE | re.DOTALL)
+        forms = _FORM_RE.findall(content)
 
         for i, form in enumerate(forms):
             form_issues = []
 
             # Check for CSRF token
-            has_csrf = bool(re.search(
-                r'(csrf|_token|authenticity_token|__RequestVerificationToken)',
-                form, re.IGNORECASE
-            ))
+            has_csrf = bool(_CSRF_RE.search(form))
 
             if not has_csrf:
                 form_issues.append('missing CSRF token')
 
             # Check for password fields without autocomplete="off"
-            password_fields = re.findall(r'<input[^>]*type=["\']password["\'][^>]*>', form, re.IGNORECASE)
+            password_fields = _PASSWORD_INPUT_RE.findall(form) if "password" in form else []
             for pf in password_fields:
-                if 'autocomplete' not in pf.lower() or 'autocomplete="off"' not in pf.lower():
+                if 'autocomplete' not in pf or 'autocomplete="off"' not in pf:
                     form_issues.append('password field allows autocomplete')
                     break
 
             # Check for action URL
-            action_match = re.search(r'action=["\']([^"\']*)["\']', form, re.IGNORECASE)
+            action_match = _ACTION_RE.search(form) if "action=" in form else None
             if action_match:
                 action = action_match.group(1)
                 # Check if form posts to HTTP on HTTPS page
@@ -596,7 +634,7 @@ class SecurityURLChecker:
                     form_issues.append('form posts to insecure HTTP endpoint')
 
             # Check for method
-            method_match = re.search(r'method=["\']([^"\']*)["\']', form, re.IGNORECASE)
+            method_match = _METHOD_RE.search(form) if "method=" in form else None
             if method_match:
                 method = method_match.group(1).upper()
                 # GET method with sensitive fields
@@ -656,39 +694,31 @@ class SecurityURLChecker:
         vulnerabilities = []
 
         # Check for exposed email addresses
-        emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', content)
-        if emails:
-            unique_emails = list(set(emails))[:5]  # Limit to 5
-            vulnerabilities.append({
-                'type': 'email_disclosure',
-                'url': url,
-                'emails': unique_emails,
-                'severity': 'low'
-            })
+        if '@' in content:
+            emails = _EMAIL_RE.findall(content)
+            if emails:
+                unique_emails = list(set(emails))[:5]  # Limit to 5
+                vulnerabilities.append({
+                    'type': 'email_disclosure',
+                    'url': url,
+                    'emails': unique_emails,
+                    'severity': 'low'
+                })
 
         # Check for internal IP addresses
-        internal_ips = re.findall(
-            r'\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b',
-            content
-        )
-        if internal_ips:
-            vulnerabilities.append({
-                'type': 'internal_ip_disclosure',
-                'url': url,
-                'ips': list(set(internal_ips))[:5],
-                'severity': 'low'
-            })
+        if '10.' in content or '172.' in content or '192.168.' in content:
+            internal_ips = _INTERNAL_IP_RE.findall(content)
+            if internal_ips:
+                vulnerabilities.append({
+                    'type': 'internal_ip_disclosure',
+                    'url': url,
+                    'ips': list(set(internal_ips))[:5],
+                    'severity': 'low'
+                })
 
         # Check for stack traces
-        stack_trace_patterns = [
-            r'at\s+[\w.]+\([\w]+\.java:\d+\)',  # Java
-            r'File\s+"[^"]+",\s+line\s+\d+',     # Python
-            r'at\s+[\w\\/.]+\.php:\d+',          # PHP
-            r'at\s+[\w.]+\s+\([^)]+:\d+:\d+\)',  # JavaScript/Node
-        ]
-
-        for pattern in stack_trace_patterns:
-            if re.search(pattern, content):
+        for compiled_re, hint in _STACK_TRACE_PATTERNS:
+            if hint in content and compiled_re.search(content):
                 vulnerabilities.append({
                     'type': 'stack_trace_exposure',
                     'url': url,
@@ -698,19 +728,10 @@ class SecurityURLChecker:
                 break
 
         # Check for API keys and secrets (specific patterns to reduce false positives)
-        secret_patterns = [
-            (r'AKIA[0-9A-Z]{16}', 'AWS Access Key ID'),
-            (r'ASIA[0-9A-Z]{16}', 'AWS Temporary Access Key'),
-            (r'(?:sk|pk)_live_[0-9a-zA-Z]{24,}', 'Stripe API Key'),
-            (r'ghp_[0-9a-zA-Z]{36}', 'GitHub Personal Access Token'),
-            (r'gho_[0-9a-zA-Z]{36}', 'GitHub OAuth Token'),
-            (r'xoxb-[0-9]{11,13}-[0-9]{11,13}-[a-zA-Z0-9]{24}', 'Slack Bot Token'),
-            (r'AIza[0-9A-Za-z\-_]{35}', 'Google API Key'),
-            (r'ya29\.[0-9A-Za-z\-_]+', 'Google OAuth Token'),
-        ]
-
-        for pattern, key_type in secret_patterns:
-            matches = re.findall(pattern, content)
+        for compiled_re, key_type, hint in _SECRET_PATTERNS:
+            if hint not in content:
+                continue
+            matches = compiled_re.findall(content)
             if matches:
                 vulnerabilities.append({
                     'type': 'api_key_exposure',
@@ -728,38 +749,13 @@ class SecurityURLChecker:
         vulnerabilities = []
         detected_tech = []
 
-        # Framework detection patterns
-        frameworks = [
-            (r'wp-content|wp-includes', 'WordPress'),
-            (r'drupal|sites/default|sites/all', 'Drupal'),
-            (r'joomla|/administrator/|com_content', 'Joomla'),
-            (r'laravel|laravel_session', 'Laravel'),
-            (r'django|csrfmiddlewaretoken', 'Django'),
-            (r'rails|action_controller|_rails', 'Ruby on Rails'),
-            (r'express|connect\.sid', 'Express.js'),
-            (r'next\.js|__next|_next', 'Next.js'),
-            (r'react|reactroot|__react', 'React'),
-            (r'angular|ng-version|ng-app', 'Angular'),
-            (r'vue\.js|v-cloak|vue-router', 'Vue.js'),
-            (r'shopify|cdn\.shopify', 'Shopify'),
-            (r'wix\.com|wixstatic', 'Wix'),
-            (r'squarespace|sqsp', 'Squarespace'),
-        ]
-
-        for pattern, tech in frameworks:
-            if re.search(pattern, content, re.IGNORECASE):
+        # Framework detection via fast C substring checks on lowercased content
+        for tokens, tech in _FRAMEWORK_TOKENS:
+            if any(tok in content for tok in tokens):
                 detected_tech.append(tech)
 
         # Check headers for technology info
-        header_tech = {
-            'X-Powered-By': None,
-            'X-AspNet-Version': 'ASP.NET',
-            'X-Generator': None,
-            'X-Drupal-Cache': 'Drupal',
-            'X-Drupal-Dynamic-Cache': 'Drupal',
-        }
-
-        for header, tech_name in header_tech.items():
+        for header, tech_name in _HEADER_TECH:
             if header in headers:
                 value = headers[header]
                 detected_tech.append(tech_name or value)
